@@ -477,6 +477,17 @@ async fn find_app_leftovers(state: State<'_, AppsState>, id: String) -> Result<L
     .map_err(|e| e.to_string())
 }
 
+/// Entrée fantôme : le logiciel est listé mais son désinstalleur a disparu.
+/// On sauvegarde sa fiche (.reg, dans le dossier de données de l'app) puis on
+/// la supprime. L'interface enchaîne ensuite sur la recherche des restes.
+#[tauri::command]
+async fn remove_broken_entry(app: AppHandle, id: String) -> Result<String, String> {
+    let dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?.join("registry-backups");
+    tauri::async_runtime::spawn_blocking(move || apps::remove_broken_entry(&id, &dir))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 /// Les restes passent par la quarantaine (récupérables 30 jours), avec des
 /// garde-fous adaptés : un sous-dossier de Program Files est autorisé ici.
 #[tauri::command]
@@ -664,6 +675,7 @@ pub fn run() {
             uninstall_app,
             is_app_installed,
             find_app_leftovers,
+            remove_broken_entry,
             quarantine_leftovers,
             start_duplicates,
             cancel_duplicates,

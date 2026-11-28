@@ -10,6 +10,12 @@
 //! Désinstallation : on lance TOUJOURS le désinstalleur officiel du logiciel.
 //! Il sait ce qu'il a installé (services, pilotes, raccourcis, registre).
 //! Supprimer le dossier à la main laisserait tout ça orphelin.
+//!
+//! Exception : les entrées « fantômes ». Leur commande de désinstallation
+//! pointe vers un exe qui n'existe plus (dossier supprimé à la main,
+//! désinstallation interrompue). Windows les garde dans la liste et affiche
+//! « Windows ne trouve pas ...unins000.exe ». Là, il n'y a plus d'assistant à
+//! lancer : on sauvegarde la fiche du registre (.reg) puis on la supprime.
 
 use crate::caches::measure;
 use serde::Serialize;
@@ -30,6 +36,7 @@ pub struct AppEntry {
     pub last_used: Option<u64>, // secondes depuis 1970
     pub run_count: Option<u32>,
     pub running: bool,
+    pub broken: bool, // désinstalleur introuvable : entrée fantôme
     #[serde(skip)]
     pub data_dir: Option<PathBuf>, // dossier de données des applis Store (mesuré avec l'appli)
 }
@@ -137,7 +144,76 @@ pub fn split_command(cmd: &str) -> Option<(String, String)> {
     }
 }
 
+/// Remplace les variables d'environnement : « %ProgramFiles%\App » →
+/// « C:\Program Files\App ». Les fiches de type REG_EXPAND_SZ sont lues
+/// brutes, sans ce remplacement. Une variable inconnue reste telle quelle.
+pub fn expand_env(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        match after.find('%') {
+            Some(end) => {
+                let name = &after[..end];
+                match std::env::var(name).ok().filter(|_| !name.is_empty()) {
+                    Some(v) => out.push_str(&v),
+                    None => out.push_str(&rest[start..start + end + 2]),
+                }
+                rest = &after[end + 1..];
+            }
+            None => {
+                out.push_str(&rest[start..]);
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Le désinstalleur a-t-il disparu ? `present` dit si un chemin existe.
+///
+/// On ne répond « oui » que si on en est SÛR, car la conséquence est de
+/// proposer la suppression de la fiche :
+/// - chemin relatif (« MsiExec.exe », « rundll32.exe ») : Windows le cherche
+///   lui-même dans ses dossiers système, on ne peut pas conclure → non ;
+/// - MSI : msiexec est toujours là, le paquet est géré par Windows → non ;
+/// - lecteur absent (disque externe débranché, D: non monté) : l'exe est
+///   peut-être juste hors ligne → non ;
+/// - chemin réseau (\\serveur\...) : idem, et le tester peut bloquer → non.
+pub fn uninstaller_missing(cmd: &str, present: impl Fn(&Path) -> bool) -> bool {
+    let Some((exe, _)) = split_command(cmd) else { return false };
+    let exe = exe.trim().trim_matches('"');
+    let lower = exe.to_ascii_lowercase();
+    if lower.ends_with("msiexec.exe") || lower.ends_with("msiexec") {
+        return false;
+    }
+    let b = exe.as_bytes();
+    let drive_path = b.len() > 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/');
+    if !drive_path || !present(Path::new(&exe[..3])) {
+        return false;
+    }
+    !present(Path::new(exe))
+}
+
+/// « Existe » au sens prudent : seule l'erreur « introuvable » compte comme
+/// absent. Un accès refusé (dossier protégé, app lancée sans droits admin)
+/// ne doit pas faire croire que le fichier a disparu.
+pub fn path_present(p: &Path) -> bool {
+    !matches!(std::fs::metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
 // ---------- Recherche des restes ----------
+
+/// Un dossier où chercher les restes. `dot_only` : n'y regarder que les
+/// dossiers cachés « .nom » (le dossier utilisateur, où les outils de dev
+/// rangent leur config : .eclipse, .gradle...). Sans ce filtre, « Music » ou
+/// « Documents » pourraient ressembler au nom d'un logiciel.
+pub struct LeftoverRoot {
+    pub path: PathBuf,
+    pub dot_only: bool,
+}
 
 pub struct LeftoverQuery<'a> {
     pub name: &'a str,
@@ -151,7 +227,7 @@ pub struct LeftoverQuery<'a> {
 /// `other_names` = cœurs de noms des logiciels ENCORE installés : un dossier
 /// qui correspond aussi à l'un d'eux n'est jamais proposé (ex. un dossier
 /// « Riot Games » quand League of Legends est encore là).
-pub fn find_leftovers(q: &LeftoverQuery, roots: &[PathBuf], other_names: &[String]) -> Vec<Leftover> {
+pub fn find_leftovers(q: &LeftoverQuery, roots: &[LeftoverRoot], other_names: &[String]) -> Vec<Leftover> {
     let core = name_core(q.name);
     let publisher = q.publisher.map(norm).unwrap_or_default();
     let mut found: Vec<Leftover> = Vec::new();
@@ -192,10 +268,13 @@ pub fn find_leftovers(q: &LeftoverQuery, roots: &[PathBuf], other_names: &[Strin
     // 2. Dossiers au nom du logiciel, et dossiers rangés sous le nom de l'éditeur
     //    (ex. AppData\Local\Riot Games\<logiciel>).
     for root in roots {
-        let Ok(rd) = std::fs::read_dir(root) else { continue };
+        let Ok(rd) = std::fs::read_dir(&root.path) else { continue };
         for entry in rd.flatten() {
             let path = entry.path();
             if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            if root.dot_only && !entry.file_name().to_string_lossy().starts_with('.') {
                 continue;
             }
             let folder = norm(&entry.file_name().to_string_lossy());
@@ -220,16 +299,24 @@ pub fn find_leftovers(q: &LeftoverQuery, roots: &[PathBuf], other_names: &[Strin
 }
 
 /// Dossiers où chercher les restes.
-pub fn leftover_roots() -> Vec<PathBuf> {
+pub fn leftover_roots() -> Vec<LeftoverRoot> {
     let var = |k: &str| std::env::var_os(k).map(PathBuf::from);
-    let mut roots: Vec<PathBuf> = ["APPDATA", "LOCALAPPDATA", "ProgramData", "ProgramFiles", "ProgramFiles(x86)"]
+    let mut dirs: Vec<PathBuf> = ["APPDATA", "LOCALAPPDATA", "ProgramData", "ProgramFiles", "ProgramFiles(x86)"]
         .iter()
         .filter_map(|k| var(k))
         .collect();
-    if let Some(home) = var("USERPROFILE") {
-        roots.push(home.join(r"AppData\LocalLow"));
+    // Installations « pour moi seulement » (VS Code, Eclipse...) : AppData\Local\Programs.
+    if let Some(local) = var("LOCALAPPDATA") {
+        dirs.push(local.join("Programs"));
     }
-    roots.dedup();
+    if let Some(home) = var("USERPROFILE") {
+        dirs.push(home.join(r"AppData\LocalLow"));
+    }
+    dirs.dedup();
+    let mut roots: Vec<LeftoverRoot> = dirs.into_iter().map(|path| LeftoverRoot { path, dot_only: false }).collect();
+    if let Some(home) = var("USERPROFILE") {
+        roots.push(LeftoverRoot { path: home, dot_only: true });
+    }
     roots
 }
 
@@ -293,6 +380,9 @@ mod imp {
                     Some(unix_to_date(secs))
                 });
 
+                let broken = s("UninstallString")
+                    .is_some_and(|c| uninstaller_missing(&expand_env(&c), path_present));
+
                 apps.push(AppEntry {
                     id: format!("reg:{src}:{sub}"),
                     name,
@@ -307,6 +397,7 @@ mod imp {
                     last_used: None,
                     run_count: None,
                     running: false,
+                    broken,
                     data_dir: None,
                 });
             }
@@ -368,6 +459,7 @@ ConvertTo-Json -InputObject @($apps | Where-Object { $_ }) -Compress
                 last_used: None,
                 run_count: None,
                 running: false,
+                broken: false,
                 data_dir: local.as_ref().map(|l| l.join("Packages").join(&r.family)),
             })
             .collect()
@@ -466,6 +558,11 @@ ConvertTo-Json -InputObject @($apps | Where-Object { $_ }) -Compress
 
         let key = open_entry(id).ok_or("Logiciel introuvable (déjà désinstallé ?)")?;
         let command: String = key.get_value("UninstallString").map_err(|_| "Pas de commande de désinstallation.")?;
+        let command = expand_env(&command);
+        // Sans ce test, Windows afficherait « Windows ne trouve pas ...unins000.exe ».
+        if uninstaller_missing(&command, path_present) {
+            return Err("Le désinstalleur de ce logiciel n'existe plus. Utilise « Nettoyer l'entrée ».".into());
+        }
         let (exe, mut args) = split_command(&command).ok_or("Commande de désinstallation illisible.")?;
 
         // Les entrées MSI utilisent parfois /I (installer/réparer) au lieu de /X (désinstaller).
@@ -483,10 +580,68 @@ ConvertTo-Json -InputObject @($apps | Where-Object { $_ }) -Compress
             .map_err(|e| format!("Impossible de lancer le désinstalleur : {e}"))?;
         Ok("Désinstalleur lancé.".into())
     }
+
+    /// Supprime la fiche d'une entrée fantôme, après l'avoir sauvegardée.
+    ///
+    /// Ordre volontaire : 1) on revérifie que le désinstalleur manque vraiment
+    /// (l'interface peut avoir une liste périmée), 2) on exporte la clé en .reg
+    /// avec l'outil officiel `reg.exe`, 3) on supprime seulement si l'export a
+    /// réussi. Un double-clic sur le .reg remet l'entrée en place.
+    pub fn remove_broken_entry(id: &str, backup_dir: &Path) -> Result<String, String> {
+        let (src, sub) = id
+            .strip_prefix("reg:")
+            .and_then(|r| r.split_once(':'))
+            .ok_or("Seules les entrées du registre peuvent être nettoyées.")?;
+        let (_, hive, path) = sources().into_iter().find(|(s, _, _)| *s == src).ok_or("Source inconnue.")?;
+
+        {
+            let key = hive.open_subkey(format!(r"{path}\{sub}")).map_err(|_| "Entrée introuvable (déjà supprimée ?)")?;
+            let command: String = key.get_value("UninstallString").map_err(|_| "Pas de commande de désinstallation.")?;
+            if !uninstaller_missing(&expand_env(&command), path_present) {
+                return Err("Le désinstalleur existe : utilise « Désinstaller ».".into());
+            }
+        }
+
+        std::fs::create_dir_all(backup_dir).map_err(|e| format!("Dossier de sauvegarde : {e}"))?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let safe: String = sub.chars().map(|c| if c.is_alphanumeric() || "-_{}.".contains(c) { c } else { '_' }).collect();
+        let file = backup_dir.join(format!("{stamp}_{src}_{safe}.reg"));
+        let hive_name = if src == "hkcu" { "HKCU" } else { "HKLM" };
+        let out = Command::new("reg.exe")
+            .args(["export", &format!(r"{hive_name}\{path}\{sub}"), &file.to_string_lossy(), "/y"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("reg.exe : {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "Sauvegarde impossible, rien n'a été supprimé : {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+
+        let parent = hive
+            .open_subkey_with_flags(path, winreg::enums::KEY_ALL_ACCESS)
+            .map_err(|e| denied_or(e, "Ouverture du registre"))?;
+        parent.delete_subkey_all(sub).map_err(|e| denied_or(e, "Suppression"))?;
+        Ok(format!("Entrée retirée de la liste Windows. Sauvegarde : {}", file.display()))
+    }
+
+    /// Les fiches HKLM (installations « pour tous les utilisateurs ») ne
+    /// sont modifiables qu'en administrateur. Message clair dans ce cas.
+    fn denied_or(e: std::io::Error, what: &str) -> String {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            "Droits administrateur nécessaires pour cette entrée : relance l'app en administrateur.".into()
+        } else {
+            format!("{what} : {e}")
+        }
+    }
 }
 
 #[cfg(windows)]
-pub use imp::{is_installed, registry_apps, store_apps, uninstall, user_assist};
+pub use imp::{is_installed, registry_apps, remove_broken_entry, store_apps, uninstall, user_assist};
 
 #[cfg(not(windows))]
 pub fn registry_apps() -> Vec<AppEntry> { Vec::new() }
@@ -498,6 +653,10 @@ pub fn user_assist() -> Vec<(String, u64, u32)> { Vec::new() }
 pub fn is_installed(_id: &str) -> bool { false }
 #[cfg(not(windows))]
 pub fn uninstall(_id: &str) -> Result<String, String> { Err("Disponible uniquement sur Windows.".into()) }
+#[cfg(not(windows))]
+pub fn remove_broken_entry(_id: &str, _backup_dir: &Path) -> Result<String, String> {
+    Err("Disponible uniquement sur Windows.".into())
+}
 
 /// Relie l'historique de lancement et les processus en cours à chaque logiciel :
 /// un exe dont le chemin commence par le dossier d'installation lui appartient.
@@ -601,7 +760,8 @@ mod tests {
         fs::create_dir_all(&install).unwrap();
 
         let q = LeftoverQuery { name: "Discord", publisher: Some("Discord Inc."), install_location: Some(install.to_str().unwrap()) };
-        let found = find_leftovers(&q, &[root.clone()], &["spotify".into()]);
+        let roots = [LeftoverRoot { path: root.clone(), dot_only: false }];
+        let found = find_leftovers(&q, &roots, &["spotify".into()]);
         let names: Vec<String> = found.iter().map(|f| Path::new(&f.path).file_name().unwrap().to_string_lossy().into_owned()).collect();
         assert!(names.contains(&"Discord".into()));
         assert!(names.contains(&"DiscordPTB".into())); // nom proche
@@ -610,14 +770,60 @@ mod tests {
 
         // Sous le dossier de l'éditeur, sans emporter les autres jeux du même éditeur
         let q = LeftoverQuery { name: "Riot Vanguard", publisher: Some("Riot Games, Inc"), install_location: None };
-        let found = find_leftovers(&q, &[root.clone()], &["leagueoflegends".into()]);
+        let found = find_leftovers(&q, &roots, &["leagueoflegends".into()]);
         assert_eq!(found.len(), 1);
         assert!(found[0].path.ends_with("Riot Vanguard"));
 
         // Un dossier qui appartient à un logiciel encore installé n'est jamais proposé
         let q = LeftoverQuery { name: "Spotify Web Helper", publisher: None, install_location: None };
-        assert!(find_leftovers(&q, &[root.clone()], &["spotify".into()]).is_empty());
+        assert!(find_leftovers(&q, &roots, &["spotify".into()]).is_empty());
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn broken_uninstallers() {
+        // Monde simulé : seuls C:\ et un désinstalleur existent.
+        let present = |p: &Path| {
+            let s = p.to_string_lossy();
+            s == "C:\\" || s == r"C:\Program Files\App\unins000.exe"
+        };
+        let missing = |c: &str| uninstaller_missing(c, present);
+        assert!(!missing(r#""C:\Program Files\App\unins000.exe" /SILENT"#)); // présent
+        assert!(missing(r#""C:\Users\Alex\AppData\Local\Programs\Eclipse\unins000.exe""#)); // le cas Eclipse
+        assert!(missing(r"C:\Old\uninstall.exe /S")); // sans guillemets
+        assert!(!missing("MsiExec.exe /X{1234-ABCD}")); // MSI : géré par Windows
+        assert!(!missing(r"C:\Windows\System32\msiexec.exe /X{1234}"));
+        assert!(!missing("rundll32.exe foo.dll,Uninstall")); // chemin relatif : on ne sait pas
+        assert!(!missing(r#""D:\Jeux\Game\unins000.exe""#)); // lecteur D: absent (disque débranché ?)
+        assert!(!missing(r"\\nas\apps\uninst.exe")); // réseau
+        assert!(!missing(""));
+    }
+
+    #[test]
+    fn env_expansion() {
+        // SAFETY : test mono-thread sur une variable propre au test.
+        unsafe { std::env::set_var("OPTI_TEST_DIR", r"C:\Apps") };
+        assert_eq!(expand_env(r"%OPTI_TEST_DIR%\x\un.exe"), r"C:\Apps\x\un.exe");
+        assert_eq!(expand_env(r"%VARIABLE_INCONNUE_42%\a"), r"%VARIABLE_INCONNUE_42%\a");
+        assert_eq!(expand_env("100% sûr"), "100% sûr");
+        assert_eq!(expand_env("sans variable"), "sans variable");
+    }
+
+    #[test]
+    fn home_dot_folders_only() {
+        let home = std::env::temp_dir().join("optimiseur_home");
+        let _ = fs::remove_dir_all(&home);
+        for d in [".eclipse", "eclipse-workspace", "Music"] {
+            fs::create_dir_all(home.join(d)).unwrap();
+        }
+        let roots = [LeftoverRoot { path: home.clone(), dot_only: true }];
+        let q = LeftoverQuery { name: "Eclipse IDE 2025-09", publisher: None, install_location: None };
+        let found = find_leftovers(&q, &roots, &[]);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].path.ends_with(".eclipse")); // jamais le dossier de projets
+        let q = LeftoverQuery { name: "MusicBee", publisher: None, install_location: None };
+        assert!(find_leftovers(&q, &roots, &[]).is_empty()); // « Music » ignoré
+        fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]
@@ -625,7 +831,7 @@ mod tests {
         let mk = |id: &str, loc: &str| AppEntry {
             id: id.into(), name: id.into(), version: None, publisher: None, install_date: None,
             size: 0, size_is_estimate: true, install_location: Some(loc.into()),
-            source: "registry", last_used: None, run_count: None, running: false, data_dir: None,
+            source: "registry", last_used: None, run_count: None, running: false, broken: false, data_dir: None,
         };
         let all = vec![
             mk("indesign", r"C:\Program Files\Adobe"),
@@ -642,7 +848,7 @@ mod tests {
         let mut apps = vec![AppEntry {
             id: "a".into(), name: "Steam".into(), version: None, publisher: None, install_date: None,
             size: 0, size_is_estimate: true, install_location: Some(r"C:\Program Files (x86)\Steam".into()),
-            source: "registry", last_used: None, run_count: None, running: false, data_dir: None,
+            source: "registry", last_used: None, run_count: None, running: false, broken: false, data_dir: None,
         }];
         let history = vec![
             (r"c:\program files (x86)\steam\steam.exe".to_string(), 100, 3),

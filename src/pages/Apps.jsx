@@ -42,7 +42,8 @@ export default function Apps() {
   const [query, setQuery] = useState("");
   const [sort, setSort] = useState("size");
   const [flow, setFlow] = useState(null); // désinstallation en cours (une à la fois)
-  const [confirmStore, setConfirmStore] = useState(null); // appli Store en attente de confirmation
+  const [confirming, setConfirming] = useState(null); // appli Store ou entrée fantôme en attente de confirmation
+  const [onlyBroken, setOnlyBroken] = useState(false);
   const panelRef = useRef(null);
 
   // Le panneau de suivi est en haut de la page : quand une désinstallation
@@ -88,9 +89,16 @@ export default function Apps() {
         const measured = sizes?.[a.id];
         return { ...a, size: measured ?? a.size, measured: measured != null };
       })
+      .filter((a) => !onlyBroken || a.broken)
       .filter((a) => !q || a.name.toLowerCase().includes(q) || a.publisher?.toLowerCase().includes(q))
       .sort(SORTS[sort].fn);
-  }, [apps.data, sizes, query, sort]);
+  }, [apps.data, sizes, query, sort, onlyBroken]);
+
+  const brokenCount = (apps.data ?? []).filter((a) => a.broken).length;
+  // Plus aucune entrée fantôme (toutes nettoyées) : on retire le filtre.
+  useEffect(() => {
+    if (onlyBroken && apps.data && brokenCount === 0) setOnlyBroken(false);
+  }, [onlyBroken, apps.data, brokenCount]);
 
   const total = list.reduce((s, a) => s + a.size, 0);
   const busy = !!flow && !["done", "error", "still", "leftovers"].includes(flow.step);
@@ -109,20 +117,34 @@ export default function Apps() {
     }
   }
 
-  async function checkLeftovers(app) {
-    setFlow({ app, step: "checking" });
+  // `extra` : infos gardées tout au long du parcours (mode, note de sauvegarde).
+  async function checkLeftovers(app, extra = {}) {
+    setFlow({ app, ...extra, step: "checking" });
     try {
       const report = await invoke("find_app_leftovers", { id: app.id });
       if (report.stillInstalled) {
-        setFlow({ app, step: "still" });
+        setFlow({ app, ...extra, step: "still" });
       } else {
         // Les correspondances sûres sont cochées d'office, les « noms proches » non.
         const selected = new Set(report.leftovers.filter((l) => l.confidence === "high").map((l) => l.path));
-        setFlow({ app, step: "leftovers", leftovers: report.leftovers, selected });
+        setFlow({ app, ...extra, step: "leftovers", leftovers: report.leftovers, selected });
         apps.reload();
       }
     } catch (err) {
-      setFlow({ app, step: "error", message: String(err) });
+      setFlow({ app, ...extra, step: "error", message: String(err) });
+    }
+  }
+
+  // Entrée fantôme : pas d'assistant à lancer. Rust sauvegarde la fiche du
+  // registre puis la supprime ; on enchaîne directement sur les restes.
+  async function cleanBrokenEntry(app) {
+    const extra = { mode: "broken" };
+    setFlow({ app, ...extra, step: "launching" });
+    try {
+      const note = await invoke("remove_broken_entry", { id: app.id });
+      await checkLeftovers(app, { ...extra, note });
+    } catch (err) {
+      setFlow({ app, ...extra, step: "error", message: String(err) });
     }
   }
 
@@ -165,7 +187,7 @@ export default function Apps() {
           flow={flow}
           setFlow={setFlow}
           onStart={startUninstall}
-          onDone={checkLeftovers}
+          onDone={(app) => checkLeftovers(app, { mode: flow.mode })}
           onQuarantine={quarantineLeftovers}
           onToggle={toggleLeftover}
         />
@@ -181,6 +203,15 @@ export default function Apps() {
             </button>
           ))}
         </div>
+        {brokenCount > 0 && (
+          <button
+            className={`btn btn--small ${onlyBroken ? "" : "btn--ghost"}`}
+            title="Logiciels listés par Windows dont le désinstalleur a disparu"
+            onClick={() => setOnlyBroken((v) => !v)}
+          >
+            Entrées fantômes ({brokenCount})
+          </button>
+        )}
         <span className="muted toolbar__info">
           {list.length} logiciels · {formatBytes(total)}
           {apps.data && !sizes && (
@@ -210,6 +241,7 @@ export default function Apps() {
                 <strong>{a.name}</strong>
                 {a.source === "store" && <Badge>Store</Badge>}
                 {a.running && <Badge tone="warn">Ouvert</Badge>}
+                {a.broken && <Badge tone="danger">Désinstalleur introuvable</Badge>}
               </span>
               <span className="hint">{[a.publisher, a.version].filter(Boolean).join(" · ")}</span>
             </span>
@@ -225,23 +257,33 @@ export default function Apps() {
             </span>
             <span className="muted">{formatDate(a.installDate)}</span>
             <span className="actions">
-              {confirmStore === a.id ? (
+              {confirming === a.id ? (
                 <>
-                  {/* Seule exception à « sans confirmation » : pour une appli Store, Windows
-                      supprime tout immédiatement (données comprises), sans assistant ni retour arrière. */}
-                  <button className="btn btn--danger btn--small" onClick={() => { setConfirmStore(null); startUninstall(a); }}>
-                    Supprimer
+                  {/* Confirmation demandée dans deux cas : appli Store (Windows supprime tout
+                      immédiatement, sans assistant ni retour arrière) et entrée fantôme
+                      (modification du registre, sauvegardée en .reg). */}
+                  <button
+                    className="btn btn--danger btn--small"
+                    onClick={() => { setConfirming(null); a.broken ? cleanBrokenEntry(a) : startUninstall(a); }}
+                  >
+                    {a.broken ? "Nettoyer" : "Supprimer"}
                   </button>
-                  <button className="btn--link" onClick={() => setConfirmStore(null)}>Annuler</button>
+                  <button className="btn--link" onClick={() => setConfirming(null)}>Annuler</button>
                 </>
               ) : (
                 <button
                   className="btn btn--ghost btn--small"
                   disabled={busy}
-                  title={a.source === "store" ? "Supprime l'appli et ses données, sans retour arrière" : "Ouvre l'assistant de désinstallation"}
-                  onClick={() => (a.source === "store" ? setConfirmStore(a.id) : startUninstall(a))}
+                  title={
+                    a.broken
+                      ? "Retire l'entrée de la liste Windows (sauvegarde .reg), puis cherche les restes"
+                      : a.source === "store"
+                        ? "Supprime l'appli et ses données, sans retour arrière"
+                        : "Ouvre l'assistant de désinstallation"
+                  }
+                  onClick={() => (a.broken || a.source === "store" ? setConfirming(a.id) : startUninstall(a))}
                 >
-                  Désinstaller
+                  {a.broken ? "Nettoyer l'entrée" : "Désinstaller"}
                 </button>
               )}
             </span>
@@ -254,6 +296,12 @@ export default function Apps() {
         Explorateur, raccourcis). Un jeu lancé depuis Steam ou un launcher n'y apparaît pas : il
         reste « Inconnue », ce qui ne veut pas dire qu'il n'a jamais servi.
       </p>
+      <p className="hint" style={{ marginTop: 8 }}>
+        « Désinstalleur introuvable » : Windows liste encore le logiciel, mais le programme de
+        désinstallation a disparu (dossier supprimé à la main, désinstallation interrompue).
+        « Nettoyer l'entrée » sauvegarde la fiche du registre dans un fichier .reg (double-clic
+        dessus pour l'annuler), la supprime, puis cherche les restes.
+      </p>
     </div>
   );
 }
@@ -261,17 +309,22 @@ export default function Apps() {
 function UninstallPanel({ flow, setFlow, onStart, onDone, onQuarantine, onToggle }) {
   const { app, step } = flow;
   const close = () => setFlow(null);
+  const broken = flow.mode === "broken";
+  const gone = broken ? `L'entrée de ${app.name} est retirée de Windows` : `${app.name} est désinstallé`;
 
   return (
     <div className="card uninstall-panel">
       <div className="card__header">
-        <h2 className="card__title">Désinstaller {app.name}</h2>
+        <h2 className="card__title">{broken ? "Nettoyer" : "Désinstaller"} {app.name}</h2>
         {["done", "error", "still", "leftovers"].includes(step) && (
           <button className="btn btn--ghost btn--small" onClick={close}>Fermer</button>
         )}
       </div>
 
-      {step === "launching" && <p className="muted">Lancement…</p>}
+      {step === "launching" && (
+        <p className="muted">{broken ? "Sauvegarde et suppression de l'entrée…" : "Lancement…"}</p>
+      )}
+      {flow.note && step !== "launching" && <p className="hint" style={{ marginBottom: 10 }}>{flow.note}</p>}
       {step === "waiting" && (
         <>
           {flow.uninstalled && (
@@ -302,11 +355,11 @@ function UninstallPanel({ flow, setFlow, onStart, onDone, onQuarantine, onToggle
       )}
       {(step === "leftovers" || step === "cleaning") && (
         flow.leftovers.length === 0 ? (
-          <p className="flash tone-ok">{app.name} est désinstallé, et aucun reste n'a été trouvé.</p>
+          <p className="flash tone-ok">{gone}, et aucun reste n'a été trouvé.</p>
         ) : (
           <>
             <p>
-              {app.name} est désinstallé. Ces dossiers portent encore son nom. Ceux marqués « sûr »
+              {gone}. Ces dossiers portent encore son nom. Ceux marqués « sûr »
               sont cochés ; vérifie les « à vérifier » avant de les cocher. Tout part en quarantaine,
               donc récupérable.
             </p>
